@@ -262,7 +262,7 @@ def load_qwen_vl_eeg(config, device):
     tokenizer = processor.tokenizer
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
-    added = tokenizer.add_special_tokens(
+    tokenizer.add_special_tokens(
         {"additional_special_tokens": [EEG_PLACEHOLDER_TOKEN]}
     )
     load_kwargs = {
@@ -274,7 +274,10 @@ def load_qwen_vl_eeg(config, device):
     base = Qwen2_5_VLForConditionalGeneration.from_pretrained(
         qwen_path, **load_kwargs
     )
-    if added or len(tokenizer) != base.get_input_embeddings().num_embeddings:
+    # Qwen2.5-VL pads its embedding table beyond len(tokenizer); the added EEG
+    # token already has a row there. Only grow, never shrink, so lm_head keeps
+    # the original shape and checkpoints stay compatible with the base model.
+    if len(tokenizer) > base.get_input_embeddings().num_embeddings:
         base.resize_token_embeddings(len(tokenizer))
     base.requires_grad_(False)
     base.config.use_cache = False
