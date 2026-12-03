@@ -110,6 +110,23 @@ def read_tusz_seizure_annotation(edf_path: str) -> dict:
                 raise ValueError(
                     f"Malformed seizure interval at {annotation_path}:{row_number}"
                 ) from exc
+            # TUSZ v2.0.6 contains one official train annotation with a
+            # zero-duration seizure row (TERM,0,0,seiz) followed by valid
+            # seizure intervals.  A point event has zero overlap with every
+            # 10-second window, so ignore it without weakening validation for
+            # negative, reversed, NaN, or infinite intervals.
+            if (
+                not np.isfinite(start)
+                or not np.isfinite(stop)
+                or start < 0
+                or stop < start
+            ):
+                raise ValueError(
+                    f"Invalid seizure interval [{start}, {stop}] at "
+                    f"{annotation_path}:{row_number}"
+                )
+            if stop == start:
+                continue
             intervals.append((start, stop))
 
     return {

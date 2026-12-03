@@ -129,6 +129,29 @@ def test_missing_tusz_annotation_is_an_error(tmp_path):
         read_tusz_seizure_annotation(str(tmp_path / "recording.edf"))
 
 
+def test_zero_duration_tusz_seizure_row_is_ignored(tmp_path):
+    from eeg_captioner.preprocessing.tueg import read_tusz_seizure_annotation
+
+    edf_path = tmp_path / "recording.edf"
+    edf_path.touch()
+    edf_path.with_suffix(".csv_bi").write_text(
+        "channel,start_time,stop_time,label,confidence\n"
+        "TERM,0.0,0.0,seiz,1.0\n"
+        "TERM,16.0,20.0,seiz,1.0\n",
+        encoding="utf-8",
+    )
+    annotation = read_tusz_seizure_annotation(str(edf_path))
+    np.testing.assert_allclose(annotation["intervals_sec"], [[16.0, 20.0]])
+
+    edf_path.with_suffix(".csv_bi").write_text(
+        "channel,start_time,stop_time,label,confidence\n"
+        "TERM,-1.0,-1.0,seiz,1.0\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Invalid seizure interval"):
+        read_tusz_seizure_annotation(str(edf_path))
+
+
 def test_feature_input_without_tusz_annotation_is_an_error(tmp_path):
     from eeg_captioner.features.io_tueg_h5 import read_input_meta
 
