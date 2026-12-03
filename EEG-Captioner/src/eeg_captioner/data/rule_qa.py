@@ -1,12 +1,15 @@
 """Export EEG-Captioner's deterministic signal-property QA without captions."""
 
 from collections import Counter
+import json
 from pathlib import Path
 import os
+import sqlite3
+import tempfile
 
 import h5py
 
-from eeg_captioner.io import read_jsonl, sha256, write_json, write_jsonl
+from eeg_captioner.io import read_jsonl, sha256, write_json
 from .calibration import load_rule_calibration, validate_processed_contract
 from .rules import MODEL_CHANNELS, parse_summary_features, script_answer
 from .summaries import SEGMENT_STEM, segment_summaries
@@ -89,46 +92,84 @@ def export_rule_qa(
     questions = read_jsonl(questions_path)
     calibration = load_rule_calibration(calibration_path)
 
-    rows = []
-    stores = {}
+    output.parent.mkdir(parents=True, exist_ok=True)
     rejections = Counter()
     eligible_by_type = Counter()
     eligible_by_question = Counter()
     segment_count = 0
-
-    for summary_path in segment_summaries(summaries):
-        match = SEGMENT_STEM.fullmatch(summary_path.stem)
-        if match is None:
-            continue
-        filename, trial_id, segment = match.groups()
-        raw_path = processed / f"{filename}.h5"
-        if not raw_path.is_file():
-            raise FileNotFoundError(f"Missing preprocessed H5 for {summary_path}: {raw_path}")
-        if raw_path not in stores:
-            validate_processed_contract(raw_path, calibration)
-            stores[raw_path] = _read_store_metadata(raw_path)
-        meta = stores[raw_path]
-        required = set(MODEL_CHANNELS) - {"OZ"}
-        if not required.issubset(meta["channels"]):
-            raise ValueError(f"{raw_path} is missing standard-19 channels")
-
-        row_index, start_sample, raw_segment_id = _locate_segment(
-            meta, trial_id, segment
+    qa_count = 0
+    current_raw_path = None
+    current_meta = None
+    temporary_paths: list[Path] = []
+    connection = None
+    qa_file = None
+    try:
+        qa_file = tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=output.parent,
+            prefix=f".{output.name}.",
+            suffix=".tmp",
+            delete=False,
         )
-        features = parse_summary_features(summary_path)
-        segment_count += 1
+        qa_tmp = Path(qa_file.name)
+        temporary_paths.append(qa_tmp)
+        db_handle = tempfile.NamedTemporaryFile(
+            dir=output.parent,
+            prefix=f".{output.name}.ids.",
+            suffix=".sqlite",
+            delete=False,
+        )
+        db_path = Path(db_handle.name)
+        db_handle.close()
+        temporary_paths.append(db_path)
+        connection = sqlite3.connect(db_path)
+        connection.execute("PRAGMA journal_mode=OFF")
+        connection.execute("PRAGMA synchronous=OFF")
+        connection.execute(
+            "CREATE TABLE qa_ids (id TEXT PRIMARY KEY) WITHOUT ROWID"
+        )
 
-        for head_index, question in enumerate(questions):
-            label, reason = script_answer(question, features, calibration)
-            if label is None:
-                rejections[reason or "rule_invalid"] += 1
-                continue
+        def emit(row: dict) -> None:
+            nonlocal qa_count
+            try:
+                connection.execute(
+                    "INSERT INTO qa_ids(id) VALUES (?)", (str(row["id"]),)
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ValueError(
+                    f"Duplicate rule-QA ID generated: {row['id']}"
+                ) from exc
+            qa_file.write(json.dumps(row, ensure_ascii=False) + "\n")
+            qa_count += 1
 
-            answer_index = question["options"].index(label)
-            answer = f"{chr(65 + answer_index)}. {label}"
-            rows.append(
-                {
-                    "id": f"{summary_path.stem}__{question['id']}",
+        with qa_file:
+            for summary_path in segment_summaries(summaries):
+                match = SEGMENT_STEM.fullmatch(summary_path.stem)
+                if match is None:
+                    continue
+                filename, trial_id, segment = match.groups()
+                raw_path = processed / f"{filename}.h5"
+                if not raw_path.is_file():
+                    raise FileNotFoundError(
+                        f"Missing preprocessed H5 for {summary_path}: {raw_path}"
+                    )
+                if raw_path != current_raw_path:
+                    validate_processed_contract(raw_path, calibration)
+                    current_meta = _read_store_metadata(raw_path)
+                    current_raw_path = raw_path
+                assert current_meta is not None
+                meta = current_meta
+                required = set(MODEL_CHANNELS) - {"OZ"}
+                if not required.issubset(meta["channels"]):
+                    raise ValueError(f"{raw_path} is missing standard-19 channels")
+
+                row_index, start_sample, raw_segment_id = _locate_segment(
+                    meta, trial_id, segment
+                )
+                features = parse_summary_features(summary_path)
+                segment_count += 1
+                common = {
                     "segment_id": summary_path.stem,
                     "raw_segment_id": raw_segment_id,
                     "eeg_path": os.path.relpath(
@@ -142,66 +183,81 @@ def export_rule_qa(
                     "source_path": meta["source_paths"][row_index],
                     "seizure_label": meta["seizure_labels"][row_index],
                     "seizure_fraction": meta["seizure_fractions"][row_index],
-                    "question_id": question["id"],
-                    "head_index": head_index,
-                    "question_type": question["type"],
-                    "question": question["question"],
-                    "options": question["options"],
-                    "answer_index": answer_index,
-                    "answer_label": label,
-                    "answer": answer,
-                    "annotation_source": "eeg_captioner_rule",
                 }
-            )
-            eligible_by_type[question["type"]] += 1
-            eligible_by_question[question["id"]] += 1
 
-        seizure_label = meta["seizure_labels"][row_index]
-        seizure_question = SEIZURE_QUESTION
-        seizure_answer_index = 0 if seizure_label == 1 else 1
-        seizure_answer_label = seizure_question["options"][seizure_answer_index]
-        rows.append(
-            {
-                "id": f"{summary_path.stem}__{seizure_question['id']}",
-                "segment_id": summary_path.stem,
-                "raw_segment_id": raw_segment_id,
-                "eeg_path": os.path.relpath(
-                    raw_path.resolve(), output.parent.resolve()
-                ),
-                "summary_path": os.path.relpath(
-                    summary_path.resolve(), output.parent.resolve()
-                ),
-                "trial_index": row_index,
-                "start_sample": start_sample,
-                "source_path": meta["source_paths"][row_index],
-                "seizure_label": seizure_label,
-                "seizure_fraction": meta["seizure_fractions"][row_index],
-                "question_id": seizure_question["id"],
-                "head_index": None,
-                "question_type": seizure_question["type"],
-                "question": seizure_question["question"],
-                "options": seizure_question["options"],
-                "answer_index": seizure_answer_index,
-                "answer_label": seizure_answer_label,
-                "answer": f"{chr(65 + seizure_answer_index)}. {seizure_answer_label}",
-                "annotation_source": "tusz_seizure_annotation",
-            }
-        )
-        eligible_by_type[seizure_question["type"]] += 1
-        eligible_by_question[seizure_question["id"]] += 1
+                for head_index, question in enumerate(questions):
+                    label, reason = script_answer(question, features, calibration)
+                    if label is None:
+                        rejections[reason or "rule_invalid"] += 1
+                        continue
 
-    if not rows:
-        raise ValueError("No eligible EEG rule-QA examples were generated")
-    if len({row["id"] for row in rows}) != len(rows):
-        raise ValueError("Duplicate rule-QA IDs generated")
+                    answer_index = question["options"].index(label)
+                    emit(
+                        {
+                            **common,
+                            "id": f"{summary_path.stem}__{question['id']}",
+                            "question_id": question["id"],
+                            "head_index": head_index,
+                            "question_type": question["type"],
+                            "question": question["question"],
+                            "options": question["options"],
+                            "answer_index": answer_index,
+                            "answer_label": label,
+                            "answer": f"{chr(65 + answer_index)}. {label}",
+                            "annotation_source": "eeg_captioner_rule",
+                        }
+                    )
+                    eligible_by_type[question["type"]] += 1
+                    eligible_by_question[question["id"]] += 1
 
-    write_jsonl(output, rows)
+                seizure_label = meta["seizure_labels"][row_index]
+                seizure_question = SEIZURE_QUESTION
+                seizure_answer_index = 0 if seizure_label == 1 else 1
+                seizure_answer_label = seizure_question["options"][
+                    seizure_answer_index
+                ]
+                emit(
+                    {
+                        **common,
+                        "id": (
+                            f"{summary_path.stem}__{seizure_question['id']}"
+                        ),
+                        "question_id": seizure_question["id"],
+                        "head_index": None,
+                        "question_type": seizure_question["type"],
+                        "question": seizure_question["question"],
+                        "options": seizure_question["options"],
+                        "answer_index": seizure_answer_index,
+                        "answer_label": seizure_answer_label,
+                        "answer": (
+                            f"{chr(65 + seizure_answer_index)}. "
+                            f"{seizure_answer_label}"
+                        ),
+                        "annotation_source": "tusz_seizure_annotation",
+                    }
+                )
+                eligible_by_type[seizure_question["type"]] += 1
+                eligible_by_question[seizure_question["id"]] += 1
+
+        if qa_count == 0:
+            raise ValueError("No eligible EEG rule-QA examples were generated")
+        connection.commit()
+        qa_tmp.replace(output)
+    finally:
+        if qa_file is not None and not qa_file.closed:
+            qa_file.close()
+        if connection is not None:
+            connection.close()
+        for path in temporary_paths:
+            if path.exists():
+                path.unlink()
+
     metadata = {
         "schema": 1,
         "annotation_source": "eeg_captioner_rule",
         "segments_seen": segment_count,
         "questions_per_segment": len(questions) + 1,
-        "qa_examples": len(rows),
+        "qa_examples": qa_count,
         "calibration_id": calibration.calibration_id,
         "calibration_path": str(calibration.path),
         "calibration_sha256": calibration.file_sha256,

@@ -62,7 +62,7 @@ gra/
 │       ├── cerebragloss_pipeline.py  # 共享 H5 窗口适配入口
 │       └── checkpoints/model.pkl     # CerebraGloss-YOLO 权重
 └── scripts/
-    └── run_tusz_data_pipeline.sh     # 当前 train 全流程脚本
+    └── run_tusz_data_pipeline.sh     # train/dev/eval 可续跑全流程脚本
 ```
 
 ## 3. 统一的数据定义
@@ -397,9 +397,9 @@ find test-runs/other-seizure-edfs/cerebragloss -name '*.json' | wc -l
 49   JSON
 ```
 
-## 11. 当前 train 数据构建命令
+## 11. train 数据构建命令
 
-当前一键脚本**只处理 TUSZ train**：
+先构建 TUSZ train，并只在 train 上拟合四个 QA 阈值：
 
 ```bash
 cd /path/to/gra
@@ -409,6 +409,7 @@ CEREBRA_PYTHON=/path/to/env/bin/python \
 bash scripts/run_tusz_data_pipeline.sh \
   /data/TUSZ/v2.0.6/edf \
   /data/derived/tusz_train \
+  train \
   16 \
   cuda:0
 ```
@@ -423,54 +424,35 @@ bash scripts/run_tusz_data_pipeline.sh \
 6. CerebraGloss 特征、PNG 和 caption；
 7. train 的 Stage 2/3 manifests。
 
-输出目录必须是新的或空的，脚本会拒绝覆盖已有关键结果。
+脚本可在中断后用同一命令重启：已经原子发布的 subject H5、features、
+summaries、规则 QA、CerebraGloss JSON/PNG 和完整 manifests 会被复用。
+CerebraGloss 在一个常驻进程内遍历全部 H5，YOLO 权重只加载一次。
 
 ## 12. dev 和 eval 的构建原则
 
-当前没有 dev/eval 一键脚本。处理时必须遵守：
+同一个脚本也处理 dev/eval，并强制遵守：
 
 - TUSZ `dev` 映射为 manifest `val`；
 - TUSZ `eval` 映射为 manifest `test`；
 - 只能读取 train 的 `qa_calibration.tusz_train.json`；
 - 不允许在 dev/eval 上重新拟合阈值。
 
-以 dev 为例：
+train 完成后，dev 命令为：
 
 ```bash
-eeg-captioner preprocess \
-  --edf-root /data/TUSZ/v2.0.6/edf \
-  --partition dev \
-  --output /data/derived/tusz_dev/processed \
-  --workers 16
-
-eeg-captioner features \
-  --config /path/to/gra/EEG-Captioner/configs/features.yaml \
-  --input-root /data/derived/tusz_dev/processed \
-  --output-root /data/derived/tusz_dev/features \
-  --disable-source-network
-
-eeg-captioner summaries \
-  --input-glob '/data/derived/tusz_dev/features/*.h5' \
-  --output-dir /data/derived/tusz_dev/summaries
-
-eeg-captioner rule-qa \
-  --processed /data/derived/tusz_dev/processed \
-  --summaries /data/derived/tusz_dev/summaries \
-  --calibration /data/derived/tusz_train/config/qa_calibration.tusz_train.json \
-  --output /data/derived/tusz_dev/annotations/signal_rule_qa.jsonl
+EEGCAP_BIN=/path/to/env/bin/eeg-captioner \
+CEREBRA_PYTHON=/path/to/env/bin/python \
+bash scripts/run_tusz_data_pipeline.sh \
+  /data/TUSZ/v2.0.6/edf \
+  /data/derived/tusz_dev \
+  dev \
+  16 \
+  cuda:0 \
+  /data/derived/tusz_train/config/qa_calibration.tusz_train.json
 ```
 
-随后逐个 H5 运行 `CerebraGloss/DataEngine/cerebragloss_pipeline.py`，最后：
-
-```bash
-eeg-captioner stage-manifests \
-  --split val \
-  --rule-qa /data/derived/tusz_dev/annotations/signal_rule_qa.jsonl \
-  --cerebragloss-root /data/derived/tusz_dev/cerebragloss \
-  --output-dir /data/derived/tusz_dev/manifests
-```
-
-eval 使用相同步骤，将 `--partition eval` 和 `--split test` 对应起来。
+eval 使用相同命令，将工作目录改为 `tusz_eval`、分区改为 `eval`；脚本自动
+将 `dev -> val`、`eval -> test`，且 dev/eval 缺少 train calibration 时直接报错。
 
 ## 13. 构建 Stage 1 encoder manifest
 
@@ -638,9 +620,9 @@ eeg-captioner train --config configs/train_stage3_smoke.yaml
 | CerebraGloss PNG  | 约 93 GiB  | 约 150 GiB      |
 | CerebraGloss JSON | 约 4 GiB   | 约 7 GiB        |
 | rule QA           | 约 6 GiB   | 约 9 GiB        |
-| Stage 2 JSONL     | 约 8 GiB   | 约 13 GiB       |
-| Stage 3 JSONL     | 约 10 GiB  | 约 16 GiB       |
-| 派生数据合计            | 约 197 GiB | 约 320 GiB      |
+| Stage 2 JSONL     | 约 3.4 GiB | 约 5.6 GiB      |
+| Stage 3 JSONL     | 约 4.8 GiB | 约 7.7 GiB      |
+| 派生数据合计            | 约 187 GiB | 约 304 GiB      |
 
 原始 TUSZ 本地约 79 GiB。建议：
 
@@ -650,44 +632,35 @@ eeg-captioner train --config configs/train_stage3_smoke.yaml
 
 ## 17. 当前最重要的技术改进
 
-### 17.1 全量数据构建的流式化
+### 17.1 已完成的全量流式化
 
-`stage_manifests.py` 已经流式处理大 QA JSONL，但上游部分仍可能一次性积累大量对象：
+以下全量路径均不再把数百万条记录整体留在内存：
 
-- `rule_qa.py` 当前使用内存列表收集全部 QA；
-- `encoder_manifest.py` 当前会读取并聚合完整 QA；
-- 全量可能产生数百万条 QA，存在高内存风险。
+- `rule_qa.py` 使用临时 JSONL 流式写入，并用临时 SQLite 检查重复 ID；
+- `encoder_manifest.py` 使用临时 SQLite 聚合每窗口 25 个标签，再流式输出；
+- `stage_manifests.py` 流式读取 QA，并用临时 SQLite 做窗口级严格 join。
 
-建议在全量运行前改为临时文件、SQLite 或分片写入。
+### 17.2 已完成的 CerebraGloss 常驻推理
 
-### 17.2 CerebraGloss 模型重复加载
-
-当前 shell 脚本对每个 H5 启动一次 Python，导致每个 H5 都重新加载 YOLO 权重。全量时应改为：
+`cerebragloss_pipeline.py --h5-root ... --resume` 现在会：
 
 - 一个常驻 Python 进程；
 - YOLO detector 只加载一次；
 - 遍历全部 H5 和全部窗口；
-- 支持断点续跑和进度 manifest；
-- 可选多进程/多 GPU 分片。
+- 已同时存在 JSON 和 PNG 的窗口自动跳过。
 
-这是全量构建前优先级最高的性能优化之一。
+后续如单卡吞吐不足，可再增加多 GPU 分片；第一版不在同一 GPU 上并发加载多个
+YOLO 实例。
 
-### 17.3 dev/eval 一键脚本
+### 17.3 已完成的 train/dev/eval 一键入口
 
-新增统一脚本参数：
-
-```text
---partition train|dev|eval
---split train|val|test
---calibration <train calibration>
---fit-calibration 仅允许 train
-```
-
-以防误在 dev/eval 上拟合阈值。
+`scripts/run_tusz_data_pipeline.sh` 接受 `train|dev|eval`，自动完成 split 映射，
+并且只有 train 可以拟合 calibration；dev/eval 必须显式读取 train 产物。
 
 ### 17.4 存储和 inode 优化
 
-- manifest 中目前同时保存 flat fields 和重复的 `messages`；训练 loader 实际会动态构造 messages，可删除序列化重复字段；
+- Stage 2/3 manifest 已只保留训练 loader 所需的 flat fields，不再序列化重复的
+  `messages` 和分析元数据；49 窗口实测两个 JSONL 合计缩小约 55%；
 - PNG/JSON 可按 subject 打包为 WebDataset tar，减少 inode 压力；
 - summaries 可在 rule QA 完成后归档或压缩；
 - 考虑 Parquet/SQLite 取代超大 JSONL，但需保持训练随机访问能力；

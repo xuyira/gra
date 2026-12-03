@@ -18,6 +18,11 @@ def main(argv=None):
         help="Optional single partition below EDF_ROOT, for example train",
     )
     p.add_argument("--workers", type=int, default=1); p.add_argument("--max-subjects", type=int)
+    p.add_argument(
+        "--resume",
+        action="store_true",
+        help="Skip subject H5 files already published by an earlier run",
+    )
     p = sub.add_parser("features", help="Extract early/middle/last numerical features", add_help=False)
     p = sub.add_parser("summaries", help="Render numerical summaries", add_help=False)
     p = sub.add_parser("source-artifacts", help="Build optional MNE source-space artifacts")
@@ -107,6 +112,7 @@ def main(argv=None):
             args.workers,
             args.max_subjects,
             partition=args.partition,
+            resume=args.resume,
         )
     elif args.command == "source-artifacts":
         from .features.source_artifacts import build_source_artifacts

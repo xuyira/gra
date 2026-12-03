@@ -180,11 +180,9 @@ that `rule_qa.raw_segment_id == cerebragloss.segment_id`, validates the H5 row
 and `[19,2000]` shape at 200 Hz, checks seizure metadata in both routes, and
 requires one JSON, PNG, nonempty caption, and seizure QA for every window.
 
-The `messages` field uses Qwen-style typed content. `image` and `text` are the
-normal Qwen-VL items; `eeg` is the custom item that the later training loader
-must replace with EEG encoder/projector embeddings. Flat `eeg_path`,
-`trial_index`, `image_path`, `instruction`, and `answer` fields are retained so
-the loader does not need to parse chat content to locate tensors.
+The manifests retain only the flat fields consumed by training: identity,
+split/stage/task type, EEG row, optional image, instruction, and answer. Qwen
+chat messages are rebuilt at load time and are not serialized redundantly.
 
 ## Stage-2 and Stage-3 training adapter
 
@@ -192,8 +190,7 @@ The new language-stage loader does not load a multi-gigabyte JSONL into RAM.
 It builds a compact byte-offset index once and seeks individual rows on demand.
 At training time it reads the H5 row, and for Stage 3 also loads the matching
 PNG through the native Qwen2.5-VL processor. Chat messages are rebuilt from the
-flat fields, so the serialized `messages` field is not treated as an
-independent source of supervision.
+flat fields.
 
 The model registers one special `<|eeg_pad|>` token and places it 200 times in
 the user prompt. A forward hook replaces those placeholder embeddings with the

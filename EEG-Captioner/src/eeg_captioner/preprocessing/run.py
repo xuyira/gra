@@ -8,7 +8,7 @@ from . import tueg
 
 
 def process_subject(task):
-    subject, output = task
+    subject, output, resume = task
     subject = Path(subject)
     paths = []
     errors = []
@@ -30,6 +30,18 @@ def process_subject(task):
     if paths:
         destination = Path(output) / (subject.name + ".h5")
         if destination.exists():
+            if resume:
+                results.append(
+                    {
+                        "status": "skipped_existing",
+                        "h5_path": str(destination),
+                    }
+                )
+                return {
+                    "subject": subject.name,
+                    "results": results,
+                    "header_errors": errors,
+                }
             raise FileExistsError(f"Refusing to overwrite {destination}")
         temporary = destination.with_suffix(".h5.partial")
         result = tueg.process_group(
@@ -47,7 +59,14 @@ def process_subject(task):
     return {"subject": subject.name, "results": results, "header_errors": errors}
 
 
-def run(edf_root, output, workers=1, max_subjects=None, partition=None):
+def run(
+    edf_root,
+    output,
+    workers=1,
+    max_subjects=None,
+    partition=None,
+    resume=False,
+):
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     if partition is None:
@@ -72,10 +91,15 @@ def run(edf_root, output, workers=1, max_subjects=None, partition=None):
         raise ValueError(f"Expected {expected}")
     if len({Path(s).name for s in subjects}) != len(subjects):
         raise ValueError("Duplicate subject IDs across partitions would overwrite H5 files")
-    tasks = [(s, str(output)) for s in subjects]
+    tasks = [(s, str(output), bool(resume)) for s in subjects]
     with ProcessPoolExecutor(max_workers=workers) as pool:
         reports = list(pool.map(process_subject, tasks))
     write_json(output / "preprocess_manifest.json", reports)
-    if any(r["header_errors"] or any(x["status"] != "ok" for x in r["results"]) for r in reports):
+    successful = {"ok", "skipped_existing"}
+    if any(
+        r["header_errors"]
+        or any(x["status"] not in successful for x in r["results"])
+        for r in reports
+    ):
         raise RuntimeError("Some recordings failed; inspect preprocess_manifest.json")
 

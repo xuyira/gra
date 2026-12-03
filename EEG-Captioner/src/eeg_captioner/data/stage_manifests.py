@@ -248,15 +248,6 @@ def _load_cerebragloss(
     return data, image_path
 
 
-def _eeg_content(eeg_path: str, qa: dict) -> dict:
-    return {
-        "type": "eeg",
-        "eeg": eeg_path,
-        "trial_index": int(qa["trial_index"]),
-        "start_sample": int(qa.get("start_sample", 0)),
-    }
-
-
 def _qa_record(
     qa: dict,
     *,
@@ -267,42 +258,17 @@ def _qa_record(
 ) -> dict:
     instruction = str(qa["question"])
     answer = str(qa["answer"])
-    user_content = [_eeg_content(eeg_path, qa)]
-    modalities = ["eeg"]
-    if image_path is not None:
-        user_content.append({"type": "image", "image": image_path})
-        modalities.append("image")
-    user_content.append({"type": "text", "text": instruction})
     record = {
         "id": str(qa["id"]),
-        "segment_id": str(qa["segment_id"]),
         "raw_segment_id": str(qa["raw_segment_id"]),
         "split": split,
         "stage": stage,
         "task_type": "qa",
-        "modalities": modalities,
         "eeg_path": eeg_path,
         "trial_index": int(qa["trial_index"]),
         "start_sample": int(qa.get("start_sample", 0)),
-        "source_path": str(qa.get("source_path", "")),
-        "seizure_label": int(qa["seizure_label"]),
-        "seizure_fraction": float(qa["seizure_fraction"]),
-        "question_id": str(qa["question_id"]),
-        "question_type": str(qa["question_type"]),
-        "head_index": qa.get("head_index"),
         "instruction": instruction,
-        "options": list(qa["options"]),
-        "answer_index": int(qa["answer_index"]),
-        "answer_label": str(qa["answer_label"]),
         "answer": answer,
-        "annotation_source": str(qa["annotation_source"]),
-        "messages": [
-            {"role": "user", "content": user_content},
-            {
-                "role": "assistant",
-                "content": [{"type": "text", "text": answer}],
-            },
-        ],
     }
     if image_path is not None:
         record["image_path"] = image_path
@@ -318,36 +284,18 @@ def _caption_record(
     image_path: str,
 ) -> dict:
     answer = cerebra["caption"].strip()
-    user_content = [
-        _eeg_content(eeg_path, qa),
-        {"type": "image", "image": image_path},
-        {"type": "text", "text": CAPTION_INSTRUCTION},
-    ]
     return {
         "id": f"{qa['segment_id']}__cerebragloss_rule_caption",
-        "segment_id": str(qa["segment_id"]),
         "raw_segment_id": str(qa["raw_segment_id"]),
         "split": split,
         "stage": "multimodal_sft",
         "task_type": "caption",
-        "modalities": ["eeg", "image"],
         "eeg_path": eeg_path,
         "trial_index": int(qa["trial_index"]),
         "start_sample": int(qa.get("start_sample", 0)),
         "image_path": image_path,
-        "source_path": str(qa.get("source_path", "")),
-        "seizure_label": int(qa["seizure_label"]),
-        "seizure_fraction": float(qa["seizure_fraction"]),
         "instruction": CAPTION_INSTRUCTION,
         "answer": answer,
-        "annotation_source": "cerebragloss_rule_caption",
-        "messages": [
-            {"role": "user", "content": user_content},
-            {
-                "role": "assistant",
-                "content": [{"type": "text", "text": answer}],
-            },
-        ],
     }
 
 

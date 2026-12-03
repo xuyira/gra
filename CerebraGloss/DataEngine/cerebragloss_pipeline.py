@@ -271,17 +271,60 @@ def _row_indices(h5_path: Path, args: argparse.Namespace) -> list[int]:
     return [0 if args.row_index is None else args.row_index]
 
 
+def _decode_h5(value) -> str:
+    return value.decode("utf-8") if isinstance(value, bytes) else str(value)
+
+
+def _pending_rows(
+    h5_path: Path,
+    output_dir: Path,
+    rows: Iterable[int],
+    *,
+    resume: bool,
+) -> tuple[list[int], int]:
+    rows = list(rows)
+    if not resume:
+        return rows, 0
+    with h5py.File(h5_path, "r") as handle:
+        segment_ids = [_decode_h5(value) for value in handle["segment_ids"][:]]
+    pending = []
+    skipped = 0
+    for row_index in rows:
+        if row_index < 0 or row_index >= len(segment_ids):
+            raise IndexError(f"Segment row out of range: {row_index}")
+        stem = segment_ids[row_index]
+        if (
+            (output_dir / f"{stem}.json").is_file()
+            and (output_dir / f"{stem}.png").is_file()
+        ):
+            skipped += 1
+        else:
+            pending.append(row_index)
+    return pending, skipped
+
+
 def _build_parser() -> argparse.ArgumentParser:
     data_engine_dir = Path(__file__).resolve().parent
     parser = argparse.ArgumentParser(
         description="Run YOLO, background, artifact, and rule-caption generation on shared EEG windows."
     )
-    parser.add_argument("--h5", required=True, type=Path, help="Shared presegmented H5 file")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--h5", type=Path, help="One shared presegmented H5 file")
+    source.add_argument(
+        "--h5-root",
+        type=Path,
+        help="Directory of shared H5 files; process all rows with one loaded model",
+    )
     parser.add_argument("--output-dir", required=True, type=Path)
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--row-index", type=int, help="Zero-based H5 row; default: 0")
     selection.add_argument("--segment-id", help="Stable segment ID")
     selection.add_argument("--all", action="store_true", help="Process every row in the H5 file")
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Skip rows whose JSON and PNG outputs both already exist",
+    )
     parser.add_argument("--device", default="auto", help="auto, cpu, cuda, or cuda:N")
     parser.set_defaults(model_path=data_engine_dir / "checkpoints" / "model.pkl")
     return parser
@@ -289,24 +332,65 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main() -> None:
     args = _build_parser().parse_args()
-    detector = WaveformDetector(
-        args.model_path,
-        device=args.device,
+    if args.h5_root is not None and (
+        args.row_index is not None or args.segment_id is not None
+    ):
+        raise ValueError("--row-index/--segment-id require a single --h5")
+    if args.h5_root is not None:
+        if not args.h5_root.is_dir():
+            raise FileNotFoundError(f"Missing H5 root: {args.h5_root}")
+        h5_paths = sorted(args.h5_root.glob("*.h5"))
+        if not h5_paths:
+            raise ValueError(f"No H5 files found under: {args.h5_root}")
+    else:
+        if not args.h5.is_file():
+            raise FileNotFoundError(f"Missing H5 file: {args.h5}")
+        h5_paths = [args.h5]
+
+    skipped_total = 0
+    written = 0
+    detector = None
+    for h5_path in h5_paths:
+        output_dir = (
+            args.output_dir / h5_path.stem
+            if args.h5_root is not None
+            else args.output_dir
+        )
+        if args.h5_root is not None:
+            with h5py.File(h5_path, "r") as handle:
+                rows = list(range(len(handle["segment_ids"])))
+        else:
+            rows = _row_indices(h5_path, args)
+        rows, skipped = _pending_rows(
+            h5_path, output_dir, rows, resume=args.resume
+        )
+        skipped_total += skipped
+        if rows and detector is None:
+            detector = WaveformDetector(
+                args.model_path,
+                device=args.device,
+            )
+        for row_index in rows:
+            assert detector is not None
+            segment = load_shared_segment(h5_path, row_index=row_index)
+            result = process_segment(
+                segment,
+                detector,
+                output_dir=output_dir,
+            )
+            written += 1
+            print(
+                f"[{h5_path.name}:{row_index}] {segment.segment_id}: "
+                f"YOLO={len(result['waveform_bboxes'])}, "
+                f"artifacts={len(result['artifact_bboxes'])}"
+            )
+    if detector is None:
+        print(f"No pending segments; skipped {skipped_total} completed segment(s).")
+        return
+    print(
+        f"Wrote {written} segment(s), skipped {skipped_total}; "
+        f"output root: {args.output_dir.resolve()}"
     )
-    rows = _row_indices(args.h5, args)
-    for row_index in rows:
-        segment = load_shared_segment(args.h5, row_index=row_index)
-        result = process_segment(
-            segment,
-            detector,
-            output_dir=args.output_dir,
-        )
-        print(
-            f"[{row_index}] {segment.segment_id}: "
-            f"YOLO={len(result['waveform_bboxes'])}, "
-            f"artifacts={len(result['artifact_bboxes'])}"
-        )
-    print(f"Wrote {len(rows)} segment(s) to: {args.output_dir.resolve()}")
 
 
 if __name__ == "__main__":

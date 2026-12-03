@@ -101,20 +101,15 @@ def test_stage_manifests_keep_stage_supervision_separate(tmp_path):
 
     assert len(stage2) == 2
     assert all(row["task_type"] == "qa" for row in stage2)
-    assert all(row["modalities"] == ["eeg"] for row in stage2)
     assert all("image_path" not in row for row in stage2)
     assert all("caption" not in row for row in stage2)
+    assert all("messages" not in row for row in stage2)
 
     assert len(stage3) == 3
     assert [row["task_type"] for row in stage3].count("qa") == 2
     assert [row["task_type"] for row in stage3].count("caption") == 1
-    assert all(row["modalities"] == ["eeg", "image"] for row in stage3)
     assert all("image_path" in row for row in stage3)
-    assert all(
-        [item["type"] for item in row["messages"][0]["content"]][:2]
-        == ["eeg", "image"]
-        for row in stage3
-    )
+    assert all("messages" not in row for row in stage3)
 
     assert metadata["stage2_eeg_projector"]["caption_examples"] == 0
     assert metadata["stage3_multimodal_sft"]["qa_examples"] == 2
