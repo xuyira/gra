@@ -12,6 +12,7 @@ def process_subject(task):
     subject = Path(subject)
     paths = []
     errors = []
+    exclusions = []
     for path in sorted(subject.rglob("*.edf")):
         try:
             with tueg.mne.io.read_raw_edf(path, preload=False, verbose=False) as raw:
@@ -25,7 +26,16 @@ def process_subject(task):
                     raise ValueError(f"Missing required standard-19 channels: {missing}")
             paths.append(str(path))
         except Exception as e:
-            errors.append({"file": str(path), "error": str(e)})
+            message = str(e)
+            record = {"file": str(path), "reason": message}
+            if (
+                message.startswith("Missing required standard-19 channels")
+                or message == "Duplicate canonical EEG channel names"
+                or message == "No EEG channels"
+            ):
+                exclusions.append(record)
+            else:
+                errors.append({"file": str(path), "error": message})
     results = []
     if paths:
         destination = Path(output) / (subject.name + ".h5")
@@ -41,6 +51,7 @@ def process_subject(task):
                     "subject": subject.name,
                     "results": results,
                     "header_errors": errors,
+                    "header_exclusions": exclusions,
                 }
             raise FileExistsError(f"Refusing to overwrite {destination}")
         temporary = destination.with_suffix(".h5.partial")
@@ -56,7 +67,12 @@ def process_subject(task):
         else:
             result["status"] = "failed"
         results.append(result)
-    return {"subject": subject.name, "results": results, "header_errors": errors}
+    return {
+        "subject": subject.name,
+        "results": results,
+        "header_errors": errors,
+        "header_exclusions": exclusions,
+    }
 
 
 def run(
@@ -95,7 +111,7 @@ def run(
     with ProcessPoolExecutor(max_workers=workers) as pool:
         reports = list(pool.map(process_subject, tasks))
     write_json(output / "preprocess_manifest.json", reports)
-    successful = {"ok", "skipped_existing"}
+    successful = {"ok", "skipped_existing", "excluded"}
     if any(
         r["header_errors"]
         or any(x["status"] not in successful for x in r["results"])

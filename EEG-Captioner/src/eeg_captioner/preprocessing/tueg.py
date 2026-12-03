@@ -225,6 +225,7 @@ def process_group(
         )
 
     errors = []
+    exclusions = []
     valid_files = []
     source_records = []
     dropped_tail_samples = []
@@ -240,10 +241,10 @@ def process_group(
                 continue
             n_segments = result["n_samples"] // SEGMENT_SAMPLES
             if n_segments == 0:
-                errors.append(
+                exclusions.append(
                     {
                         "file": edf_path,
-                        "error": (
+                        "reason": (
                             f"recording has {result['n_samples']} samples after resampling; "
                             f"at least {SEGMENT_SAMPLES} are required"
                         ),
@@ -274,7 +275,12 @@ def process_group(
             )
 
     if not valid_files:
-        return {"status": "empty", "h5_path": None, "errors": errors}
+        return {
+            "status": "excluded" if exclusions and not errors else "failed",
+            "h5_path": None,
+            "errors": errors,
+            "exclusions": exclusions,
+        }
 
     n_source_trials = len(valid_files)
     n_segments = sum(record["n_segments"] for record in source_records)
@@ -438,6 +444,7 @@ def process_group(
         "total_duration_sec": n_segments * SEGMENT_DURATION_SEC,
         "dropped_tail_samples": int(sum(dropped_tail_samples)),
         "errors": errors,
+        "exclusions": exclusions,
     }
 
 

@@ -122,6 +122,51 @@ def test_preprocess_filters_units_and_h5(tmp_path, monkeypatch):
     )
 
 
+def test_preprocess_excludes_short_recording_but_keeps_valid_window(
+    tmp_path, monkeypatch
+):
+    from eeg_captioner.preprocessing import tueg
+
+    short = tmp_path / "short.edf"
+    valid = tmp_path / "valid.edf"
+    short.touch()
+    valid.touch()
+
+    def fake_annotation(path):
+        return {
+            "intervals_sec": np.empty((0, 2), dtype=np.float32),
+            "annotation_path": str(path) + ".csv_bi",
+        }
+
+    def fake_process(path, channel_order):
+        n_samples = 1000 if Path(path).name == "short.edf" else 2000
+        return {
+            "error": None,
+            "data": np.zeros((19, n_samples), dtype=np.float32),
+            "n_samples": n_samples,
+            "original_sfreq": 200.0,
+            "source_path": str(path),
+            "trial_id": Path(path).stem,
+        }
+
+    monkeypatch.setattr(tueg, "read_tusz_seizure_annotation", fake_annotation)
+    monkeypatch.setattr(tueg, "process_single_edf", fake_process)
+    output = tmp_path / "mixed.h5"
+    result = tueg.process_group(
+        [str(short), str(valid)],
+        str(output),
+        "subject",
+        list(STANDARD_19_CHANNELS),
+    )
+    assert result["status"] == "ok"
+    assert result["errors"] == []
+    assert len(result["exclusions"]) == 1
+    assert "at least 2000" in result["exclusions"][0]["reason"]
+    with h5py.File(output, "r") as handle:
+        assert handle["data"].shape == (1, 19, 2000)
+        assert handle["segment_ids"][:].tolist() == [b"valid__seg0000"]
+
+
 def test_missing_tusz_annotation_is_an_error(tmp_path):
     from eeg_captioner.preprocessing.tueg import read_tusz_seizure_annotation
 
